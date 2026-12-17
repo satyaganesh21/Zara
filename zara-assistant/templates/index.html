@@ -601,14 +601,21 @@
     </div>
   </div>
 
-  <script>
+ <script>
     const API_BASE_KEY = 'zara_api_base';
     const WAKE_PHRASES = ['hey zara', 'zara', 'హే జారా', 'हे ज़ारा', 'ஹே ஜாரா', 'ಹೇ ಜಾರಾ'];
+    const BURST_MERGE_WINDOW_MS = 650;
 
     let apiBase = (localStorage.getItem(API_BASE_KEY) || '').replace(/\/+$/, '');
     let recognition = null;
     let isListening = false;
     let alwaysListen = false;
+
+    // Rapid-command batching & queue state
+    let isBusy = false;
+    let burstTimer = null;
+    let pendingBurst = [];
+    const commandQueue = [];
 
     const orbWrap = document.getElementById('orbWrap');
     const orbLabel = document.getElementById('orbLabel');
@@ -671,40 +678,89 @@
         const blob = await res.blob();
         const audio = new Audio(URL.createObjectURL(blob));
         setOrbState('listening', 'Speaking...');
-        audio.onended = () => setOrbState('idle');
-        await audio.play();
+        await new Promise((resolve) => {
+          audio.onended = resolve;
+          audio.onerror = resolve;
+          audio.play().catch(resolve);
+        });
       } catch (_) {
-        setOrbState('idle');
+        // Ignore TTS playback errors so queued commands continue
+      } finally {
+        if (!isBusy && commandQueue.length === 0) {
+          setOrbState('idle');
+        }
       }
     }
 
-    async function sendText(text) {
-      const clean = (text || '').trim();
-      if (!clean) return;
-      appendMessage('user', clean);
-      promptInput.value = '';
-      setOrbState('thinking', 'Thinking...');
-
+    async function dispatchCommand(combinedText) {
       const lang = langSelect.value;
+      setOrbState('thinking', 'Thinking...');
       try {
         const res = await apiFetch('/trigger_zara', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: clean, lang })
+          body: JSON.stringify({ text: combinedText, lang })
         });
         const data = await res.json();
         const reply = data.reply || 'No response received.';
         appendMessage('bot', reply, data.tool_result || null);
-        setOrbState('idle');
-        speakReply(reply, lang);
+        await speakReply(reply, lang);
       } catch (err) {
         appendMessage('bot', `Connection error: ${err.message}`);
-        setOrbState('idle', 'Offline / unreachable');
+      }
+    }
+
+    async function flushCommandQueue() {
+      if (isBusy) return;
+      isBusy = true;
+
+      while (commandQueue.length > 0) {
+        // Combine commands that arrived together in the same batch so Zara answers them together
+        const batch = commandQueue.splice(0, commandQueue.length);
+        const combined = batch.join('\n');
+        await dispatchCommand(combined);
+      }
+
+      isBusy = false;
+      if (!isListening) {
+        setOrbState('idle');
+      }
+    }
+
+    function flushBurstBuffer() {
+      clearTimeout(burstTimer);
+      burstTimer = null;
+      if (pendingBurst.length === 0) return;
+      const items = pendingBurst.splice(0, pendingBurst.length);
+      commandQueue.push(...items);
+      if (isBusy) {
+        setOrbState('thinking', `Queued (${commandQueue.length})...`);
+      } else {
+        flushCommandQueue();
+      }
+    }
+
+    // Accepts single or rapid back-to-back commands
+    function sendText(text) {
+      const clean = (text || '').trim();
+      if (!clean) return;
+      appendMessage('user', clean);
+      if (promptInput.value.trim() === clean) {
+        promptInput.value = '';
+      }
+      pendingBurst.push(clean);
+      clearTimeout(burstTimer);
+      burstTimer = setTimeout(flushBurstBuffer, BURST_MERGE_WINDOW_MS);
+      if (isBusy) {
+        setOrbState('thinking', `Collecting (${pendingBurst.length + commandQueue.length})...`);
       }
     }
 
     function submitPrompt() {
-      sendText(promptInput.value);
+      const val = promptInput.value.trim();
+      if (!val) return;
+      promptInput.value = '';
+      sendText(val);
     }
 
     promptInput.addEventListener('keydown', (e) => {
@@ -733,7 +789,7 @@
         document.getElementById('voiceBtn').classList.remove('active');
         if (alwaysListen) {
           setTimeout(() => startListening(), 400);
-        } else {
+        } else if (!isBusy) {
           setOrbState('idle');
         }
       };
@@ -782,9 +838,12 @@
     }
 
     function resetChat() {
+      clearTimeout(burstTimer);
+      pendingBurst.length = 0;
+      commandQueue.length = 0;
       messages.innerHTML = '';
       hero.classList.remove('compact');
-      setOrbState('idle');
+      if (!isBusy) setOrbState('idle');
     }
 
     function openSettings() {
