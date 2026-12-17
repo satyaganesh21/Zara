@@ -1,0 +1,1 @@
+After `npm run android:init`, run `../../scripts/ensure_android_permissions.ps1` from the `zara-app` directory. Android development also requires an Android SDK/NDK and an authenticated, reachable Zara backend; the current backend is local-only by default.

@@ -1,0 +1,10 @@
+﻿.env
+zara-assistant/.env
+.venv/
+venv/
+zara-assistant/venv/
+zara-app/node_modules/
+node_modules/
+__pycache__/
+**/__pycache__/
+*.db

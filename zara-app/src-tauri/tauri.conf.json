@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Zara",
+  "version": "0.1.0",
+  "identifier": "com.zara.assistant",
+  "build": {
+    "beforeDevCommand": "..\\.venv\\Scripts\\python.exe ..\\zara-assistant\\app.py",
+    "devUrl": "http://127.0.0.1:5000",
+    "frontendDist": "../../zara-assistant/templates"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Zara",
+        "width": 1100,
+        "height": 760,
+        "minWidth": 720,
+        "minHeight": 560,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Productivity",
+    "shortDescription": "Zara desktop assistant"
+  }
+}

@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Half‑Width Page</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+/* Root container that takes 50% of viewport width and centers it */
+body {
+  margin: 0;
+  font-family: Arial, sans-serif;
+  background: #f4f4f4;
+}
+.container {
+  width: 50%;          /* 50% of the viewport width */
+  margin: 0 auto;      /* center horizontally */
+  background: #fff;
+  padding: 1rem;
+  box-sizing: border-box;
+  min-height: 100vh;   /* full height */
+  display: flex;
+  flex-direction: column;
+}
+header, footer {
+  background: #333;
+  color: #fff;
+  padding: 0.5rem 1rem;
+}
+main {
+  flex: 1;
+  padding: 1rem 0;
+}
+nav ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  gap: 1rem;
+}
+nav a {
+  color: #fff;
+  text-decoration: none;
+}
+@media (max-width: 768px) {
+  .container {
+    width: 90%; /* fallback for small screens */
+  }
+}
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>Half‑Width Page</h1>
+  </header>
+  <nav>
+    <ul>
+      <li><a href="#">Home</a></li>
+      <li><a href="#">About</a></li>
+      <li><a href="#">Contact</a></li>
+    </ul>
+  </nav>
+  <main>
+    <p>This is a simple page that occupies 50% of the viewport width. Add your content here.</p>
+  </main>
+  <footer>
+    <p>&copy; 2026 Your Company</p>
+  </footer>
+</div>
+</body>
+</html>
