@@ -1,11 +1,7 @@
-flask
+﻿flask
 requests
 python-dotenv
 Pillow
 psutil
 edge-tts
-pywebview
-pyautogui
-pycaw
-comtypes
 gunicorn
