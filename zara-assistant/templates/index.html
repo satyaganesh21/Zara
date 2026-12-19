@@ -22,7 +22,7 @@
       --shadow-soft: 0 20px 50px rgba(15, 23, 42, 0.06);
     }
 
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
     body {
       font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
@@ -601,26 +601,31 @@
     </div>
   </div>
 
-<script>
+  <script>
     const API_BASE_KEY = 'zara_api_base';
     const WAKE_PHRASES = ['hey zara', 'zara', 'హే జారా', 'हे ज़ारा', 'ஹே ஜாரா', 'ಹೇ ಜಾರಾ'];
-    const BURST_MERGE_WINDOW_MS = 650;
     const DUPLICATE_COOLDOWN_MS = 2500;
 
     let apiBase = (localStorage.getItem(API_BASE_KEY) || '').replace(/\/+$/, '');
     let recognition = null;
     let isListening = false;
     let alwaysListen = false;
+    let isBusy = false;
+    let lastSpeechError = '';
+    let restartTimer = null;
 
     // Duplicate-speech protection
     let lastTranscript = '';
     let lastTranscriptAt = 0;
 
-    // Rapid-command batching & sequential queue state
-    let isBusy = false;
-    let burstTimer = null;
-    let pendingBurst = [];
-    const commandQueue = [];
+    // Active turn & barge-in playback state
+    let activeTurnId = 0;
+    let activeController = null;
+    let activeAudio = null;
+    let activeAudioUrl = null;
+
+    // SSE stream state
+    let eventSource = null;
 
     const orbWrap = document.getElementById('orbWrap');
     const orbLabel = document.getElementById('orbLabel');
@@ -672,96 +677,122 @@
       stage.scrollTop = stage.scrollHeight;
     }
 
-    async function speakReply(text, lang) {
+    function stopCurrentOutput() {
+      activeTurnId += 1;
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
+      if (activeAudio) {
+        activeAudio.onended = null;
+        activeAudio.onerror = null;
+        activeAudio.pause();
+        activeAudio.currentTime = 0;
+        activeAudio = null;
+      }
+      if (activeAudioUrl) {
+        URL.revokeObjectURL(activeAudioUrl);
+        activeAudioUrl = null;
+      }
+      if ('speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    }
+
+    async function speakReply(text, lang, turnId, signal) {
+      if (turnId !== activeTurnId) return;
       try {
         const res = await apiFetch('/speak', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, lang })
+          body: JSON.stringify({ text, lang }),
+          signal
         });
-        if (!res.ok) return;
+        if (!res.ok || turnId !== activeTurnId) return;
+
         const blob = await res.blob();
+        if (turnId !== activeTurnId) return;
+
         const audioUrl = URL.createObjectURL(blob);
         const audio = new Audio(audioUrl);
+        activeAudio = audio;
+        activeAudioUrl = audioUrl;
+
         setOrbState('listening', 'Speaking...');
         await new Promise((resolve) => {
-          const cleanup = () => {
-            URL.revokeObjectURL(audioUrl);
+          const done = () => {
+            if (activeAudio === audio) activeAudio = null;
+            if (activeAudioUrl === audioUrl) {
+              URL.revokeObjectURL(audioUrl);
+              activeAudioUrl = null;
+            }
             resolve();
           };
-          audio.onended = cleanup;
-          audio.onerror = cleanup;
-          audio.play().catch(cleanup);
+          audio.onended = done;
+          audio.onerror = done;
+          audio.play().catch(done);
         });
-      } catch (_) {
-        // Ignore TTS playback errors so queued commands continue
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          // Ignore TTS playback errors so text reply stays visible
+        }
       } finally {
-        if (!isBusy && commandQueue.length === 0 && !isListening) {
+        if (turnId === activeTurnId && !isListening) {
           setOrbState('idle');
         }
       }
     }
 
-    async function dispatchCommand(combinedText) {
-      const lang = langSelect.value;
-      setOrbState('thinking', 'Thinking...');
-      try {
-        const res = await apiFetch('/trigger_zara', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: combinedText, lang })
-        });
-        const data = await res.json();
-        const reply = data.reply || 'No response received.';
-        appendMessage('bot', reply, data.tool_result || null);
-        await speakReply(reply, lang);
-      } catch (err) {
-        appendMessage('bot', `Connection error: ${err.message}`);
-      }
-    }
-
-    async function flushCommandQueue() {
-      if (isBusy) return;
-      isBusy = true;
-
-      while (commandQueue.length > 0) {
-        const batch = commandQueue.splice(0, commandQueue.length);
-        const combined = batch.join('\n');
-        await dispatchCommand(combined);
-      }
-
-      isBusy = false;
-      if (!isListening) {
-        setOrbState('idle');
-      }
-    }
-
-    function flushBurstBuffer() {
-      clearTimeout(burstTimer);
-      burstTimer = null;
-      if (pendingBurst.length === 0) return;
-      const items = pendingBurst.splice(0, pendingBurst.length);
-      commandQueue.push(...items);
-      if (isBusy) {
-        setOrbState('thinking', `Queued (${commandQueue.length})...`);
-      } else {
-        flushCommandQueue();
-      }
-    }
-
-    // Accepts single or rapid back-to-back commands
-    function sendText(text) {
+    async function sendText(text) {
       const clean = (text || '').trim();
       if (!clean) return;
+
+      // Immediate barge-in: cancel previous request & audio
+      stopCurrentOutput();
+      const turnId = activeTurnId;
+      const controller = new AbortController();
+      activeController = controller;
+
       appendMessage('user', clean);
       if (promptInput.value.trim() === clean) {
         promptInput.value = '';
       }
-      pendingBurst.push(clean);
-      clearTimeout(burstTimer);
-      burstTimer = setTimeout(flushBurstBuffer, BURST_MERGE_WINDOW_MS);
-      if (isBusy) {
-        setOrbState('thinking', `Collecting (${pendingBurst.length + commandQueue.length})...`);
+
+      const lang = langSelect.value;
+      isBusy = true;
+      setOrbState('thinking', 'Thinking...');
+
+      try {
+        const res = await apiFetch('/trigger_zara', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: clean, lang }),
+          signal: controller.signal
+        });
+        const raw = await res.text();
+        let data = {};
+        try {
+          data = JSON.parse(raw);
+        } catch (_) {
+          data = { reply: raw || `HTTP ${res.status}` };
+        }
+
+        if (turnId !== activeTurnId) return;
+        const reply = data.reply || 'No response received.';
+        appendMessage('bot', reply, data.tool_result || null);
+        await speakReply(reply, lang, turnId, controller.signal);
+      } catch (err) {
+        if (err.name !== 'AbortError' && turnId === activeTurnId) {
+          appendMessage('bot', `Connection error: ${err.message}`);
+        }
+      } finally {
+        if (activeController === controller) {
+          activeController = null;
+        }
+        if (turnId === activeTurnId) {
+          isBusy = false;
+          if (!isListening) setOrbState('idle');
+        }
       }
     }
 
@@ -816,16 +847,20 @@
       rec.onend = () => {
         isListening = false;
         document.getElementById('voiceBtn').classList.remove('active');
-        if (alwaysListen) {
-          setTimeout(() => startListening(), 900);
+        clearTimeout(restartTimer);
+        const blocked = lastSpeechError === 'not-allowed' || lastSpeechError === 'service-not-allowed';
+        if (alwaysListen && !blocked) {
+          restartTimer = setTimeout(() => startListening(), 900);
         } else if (!isBusy) {
           setOrbState('idle');
         }
       };
 
-      rec.onerror = () => {
+      rec.onerror = (e) => {
+        lastSpeechError = e.error || 'unknown';
         isListening = false;
         document.getElementById('voiceBtn').classList.remove('active');
+        showToast(`Mic error: ${lastSpeechError}`);
         if (!isBusy) setOrbState('idle');
       };
 
@@ -834,11 +869,17 @@
 
     function startListening() {
       if (isListening) return;
+      if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
+        showToast('Microphone requires HTTPS on deployed sites.');
+        return;
+      }
       if (!recognition) recognition = initSpeech();
       if (!recognition) {
         showToast('Speech recognition is not supported in this browser.');
         return;
       }
+      clearTimeout(restartTimer);
+      lastSpeechError = '';
       recognition.lang = langSelect.value;
       try {
         recognition.start();
@@ -849,6 +890,7 @@
     }
 
     function toggleVoice() {
+      clearTimeout(restartTimer);
       if (isListening && recognition) {
         recognition.stop();
         return;
@@ -859,10 +901,13 @@
     function toggleAlwaysListen() {
       alwaysListen = !alwaysListen;
       document.getElementById('alwaysBtn').classList.toggle('active', alwaysListen);
+      clearTimeout(restartTimer);
       if (alwaysListen) {
         startListening();
       } else if (recognition && isListening) {
         recognition.stop();
+      } else if (!isBusy) {
+        setOrbState('idle');
       }
     }
 
@@ -878,14 +923,14 @@
     }
 
     function resetChat() {
-      clearTimeout(burstTimer);
-      pendingBurst.length = 0;
-      commandQueue.length = 0;
+      stopCurrentOutput();
+      clearTimeout(restartTimer);
       lastTranscript = '';
       lastTranscriptAt = 0;
       messages.innerHTML = '';
       hero.classList.remove('compact');
-      if (!isBusy && !isListening) setOrbState('idle');
+      isBusy = false;
+      if (!isListening) setOrbState('idle');
     }
 
     function openSettings() {
@@ -897,24 +942,32 @@
       document.getElementById('settingsModal').classList.remove('open');
     }
 
+    function connectEvents() {
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+      try {
+        const evUrl = apiBase ? `${apiBase}/assistant/events` : '/assistant/events';
+        eventSource = new EventSource(evUrl);
+        eventSource.onmessage = (e) => {
+          try {
+            const payload = JSON.parse(e.data);
+            if (payload.message) showToast(payload.message);
+          } catch (_) {}
+        };
+      } catch (_) {}
+    }
+
     function saveSettings() {
       apiBase = document.getElementById('apiBaseInput').value.trim().replace(/\/+$/, '');
       localStorage.setItem(API_BASE_KEY, apiBase);
+      connectEvents();
       closeSettings();
       showToast('Backend URL saved.');
     }
 
-    // Live proactive alerts via SSE
-    try {
-      const evUrl = apiBase ? `${apiBase}/assistant/events` : '/assistant/events';
-      const es = new EventSource(evUrl);
-      es.onmessage = (e) => {
-        try {
-          const payload = JSON.parse(e.data);
-          if (payload.message) showToast(payload.message);
-        } catch (_) {}
-      };
-    } catch (_) {}
+    connectEvents();
   </script>
 </body>
 </html>
