@@ -1,6 +1,5 @@
 ﻿import os
 import re
-import io
 import json
 import logging
 import sys
@@ -12,8 +11,10 @@ import subprocess
 import threading
 import queue
 import concurrent.futures
-import requests
 import sqlite3
+from urllib.parse import quote
+
+import requests
 import edge_tts
 from dotenv import load_dotenv
 from flask import Flask, render_template, jsonify, request, Response, send_from_directory
@@ -77,12 +78,18 @@ ALLOWED_ORIGINS = {
 
 app = Flask(__name__)
 
+
+class TTSQueueFullError(Exception):
+    pass
+
+
 _TTS_QUEUE = queue.Queue(maxsize=24)
 _TTS_LOCK = threading.Lock()
 _TTS_WORKER_THREAD = None
 _TTS_WORKER_LOOP = None
 _MONITOR_STARTED = False
 _MONITOR_LOCK = threading.Lock()
+_DB_LOCK = threading.Lock()
 
 
 def _ensure_monitor_started():
@@ -110,16 +117,21 @@ def _start_tts_worker():
                 item = _TTS_QUEUE.get()
                 if item is None:
                     break
+                future = item.get("future")
                 try:
+                    if future is not None and future.cancelled():
+                        continue
                     audio_bytes = _TTS_WORKER_LOOP.run_until_complete(
                         _generate_voice_payload(item["text"], item["lang"])
                     )
-                    if item.get("future") is not None and not item["future"].cancelled():
-                        item["future"].set_result(audio_bytes)
+                    if future is not None and not future.cancelled():
+                        future.set_result(audio_bytes)
                 except Exception as exc:
-                    if item.get("future") is not None and not item["future"].cancelled():
-                        item["future"].set_exception(exc)
+                    if future is not None and not future.cancelled():
+                        future.set_exception(exc)
                     logger.exception("Background TTS worker failed")
+                finally:
+                    _TTS_QUEUE.task_done()
 
         _TTS_WORKER_THREAD = threading.Thread(
             target=_worker_main, name="zara-tts-worker", daemon=True
@@ -156,7 +168,10 @@ async def _generate_voice_payload(text: str, lang: str) -> bytes:
 def queue_tts_request(text: str, lang: str):
     _start_tts_worker()
     future = concurrent.futures.Future()
-    _TTS_QUEUE.put({"text": text, "lang": lang, "future": future}, timeout=2)
+    try:
+        _TTS_QUEUE.put({"text": text, "lang": lang, "future": future}, timeout=2)
+    except queue.Full as exc:
+        raise TTSQueueFullError("TTS queue is full") from exc
     return future
 
 
@@ -206,6 +221,9 @@ def list_project_files(requested_path: str = "") -> str:
 
 def read_project_file(path: str, limit: int = 700) -> str:
     safe_path = resolve_project_path(path)
+    base_name = os.path.basename(safe_path).lower()
+    if base_name == ".env" or base_name.endswith((".db", ".sqlite", ".sqlite3")):
+        return "Reading environment or database files is restricted."
     try:
         if not os.path.exists(safe_path) or not os.path.isfile(safe_path):
             return f"I could not find a readable file at: {path}"
@@ -346,7 +364,7 @@ def find_project_file(match_name: str) -> str:
 
     normalized_input = re.sub(r"[^a-z0-9]+", "", clean.lower())
     for root, dirs, files in os.walk(PROJECT_ROOT):
-        dirs[:] = [d for d in dirs if d not in {".git", "__pycache__", ".venv", "venv", "node_modules"}]
+        dirs[:] = [d for d in dirs if d not in {".git", "__pycache__", ".venv", "venv", "node_modules", "target"}]
         for name in files:
             normalized_name = re.sub(r"[^a-z0-9]+", "", name.lower())
             if normalized_name == normalized_input:
@@ -404,11 +422,12 @@ def search_project_content(query: str, limit: int = 5) -> str:
         return "Tell me what I should search for inside the project."
 
     matches = []
-    skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules"}
+    skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules", "target"}
     for root, dirs, files in os.walk(PROJECT_ROOT):
         dirs[:] = [d for d in dirs if d not in skip_dirs]
         for name in files:
-            if name.startswith(".") and name not in {".env"}:
+            low_name = name.lower()
+            if name.startswith(".") or low_name in {".env", "zara_memory.db"} or low_name.endswith((".db", ".sqlite", ".sqlite3")):
                 continue
             path = os.path.join(root, name)
             try:
@@ -514,7 +533,9 @@ def get_db_connection():
             return psycopg2.connect(DATABASE_URL)
         except Exception as exc:
             logger.warning("PostgreSQL connection failed (%s); falling back to local SQLite", exc)
-    return sqlite3.connect(LOCAL_SQLITE_PATH)
+    conn = sqlite3.connect(LOCAL_SQLITE_PATH, timeout=10.0, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    return conn
 
 
 def is_postgres(conn):
@@ -522,126 +543,132 @@ def is_postgres(conn):
 
 
 def init_db():
-    conn = get_db_connection()
-    cur = conn.cursor()
-    if is_postgres(conn):
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS conversations (
-                id SERIAL PRIMARY KEY,
-                ts TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-                role VARCHAR(20) NOT NULL,
-                lang VARCHAR(10),
+    with _DB_LOCK:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        if is_postgres(conn):
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id SERIAL PRIMARY KEY,
+                    ts TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+                    role VARCHAR(20) NOT NULL,
+                    lang VARCHAR(10),
+                    text TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS facts (
+                    id SERIAL PRIMARY KEY,
+                    ts TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+                    fact TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id SERIAL PRIMARY KEY,
+                    task TEXT NOT NULL,
+                    due_time DOUBLE PRECISION NOT NULL,
+                    is_fired INT DEFAULT 0
+                );
+            """)
+        else:
+            cur.execute("""CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                role TEXT NOT NULL,
+                lang TEXT,
                 text TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS facts (
-                id SERIAL PRIMARY KEY,
-                ts TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+            )""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS facts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
                 fact TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS reminders (
-                id SERIAL PRIMARY KEY,
+            )""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS reminders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 task TEXT NOT NULL,
-                due_time DOUBLE PRECISION NOT NULL,
-                is_fired INT DEFAULT 0
-            );
-        """)
-    else:
-        cur.execute("""CREATE TABLE IF NOT EXISTS conversations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts TEXT NOT NULL,
-            role TEXT NOT NULL,
-            lang TEXT,
-            text TEXT NOT NULL
-        )""")
-        cur.execute("""CREATE TABLE IF NOT EXISTS facts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts TEXT NOT NULL,
-            fact TEXT NOT NULL
-        )""")
-        cur.execute("""CREATE TABLE IF NOT EXISTS reminders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task TEXT NOT NULL,
-            due_time REAL NOT NULL,
-            is_fired INTEGER DEFAULT 0
-        )""")
-    conn.commit()
-    cur.close()
-    conn.close()
+                due_time REAL NOT NULL,
+                is_fired INTEGER DEFAULT 0
+            )""")
+        conn.commit()
+        cur.close()
+        conn.close()
 
 
 init_db()
 
 
 def log_turn(role: str, text: str, lang: str = ""):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    if is_postgres(conn):
-        cur.execute(
-            "INSERT INTO conversations (role, lang, text) VALUES (%s, %s, %s)",
-            (role, lang, text),
-        )
-    else:
-        cur.execute(
-            "INSERT INTO conversations (ts, role, lang, text) VALUES (?, ?, ?, ?)",
-            (datetime.datetime.now(datetime.timezone.utc).isoformat(), role, lang, text),
-        )
-    conn.commit()
-    cur.close()
-    conn.close()
+    with _DB_LOCK:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        if is_postgres(conn):
+            cur.execute(
+                "INSERT INTO conversations (role, lang, text) VALUES (%s, %s, %s)",
+                (role, lang, text),
+            )
+        else:
+            cur.execute(
+                "INSERT INTO conversations (ts, role, lang, text) VALUES (?, ?, ?, ?)",
+                (datetime.datetime.now(datetime.timezone.utc).isoformat(), role, lang, text),
+            )
+        conn.commit()
+        cur.close()
+        conn.close()
 
 
 def recent_history(limit: int = MAX_HISTORY_TURNS):
-    conn = get_db_connection()
-    if is_postgres(conn):
-        cur = conn.cursor()
-        cur.execute("SELECT role, text FROM conversations ORDER BY id DESC LIMIT %s", (limit,))
-        rows = cur.fetchall()
-        result = [{"role": r[0], "text": r[1]} for r in reversed(rows)]
-    else:
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        rows = cur.execute(
-            "SELECT role, text FROM conversations ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
-        result = [{"role": r["role"], "text": r["text"]} for r in reversed(rows)]
-    cur.close()
-    conn.close()
-    return result
+    with _DB_LOCK:
+        conn = get_db_connection()
+        if is_postgres(conn):
+            cur = conn.cursor()
+            cur.execute("SELECT role, text FROM conversations ORDER BY id DESC LIMIT %s", (limit,))
+            rows = cur.fetchall()
+            result = [{"role": r[0], "text": r[1]} for r in reversed(rows)]
+        else:
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            rows = cur.execute(
+                "SELECT role, text FROM conversations ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            result = [{"role": r["role"], "text": r["text"]} for r in reversed(rows)]
+        cur.close()
+        conn.close()
+        return result
 
 
 def add_fact(fact_text: str):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    if is_postgres(conn):
-        cur.execute("INSERT INTO facts (fact) VALUES (%s)", (fact_text,))
-    else:
-        cur.execute(
-            "INSERT INTO facts (ts, fact) VALUES (?, ?)",
-            (datetime.datetime.now(datetime.timezone.utc).isoformat(), fact_text),
-        )
-    conn.commit()
-    cur.close()
-    conn.close()
+    with _DB_LOCK:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        if is_postgres(conn):
+            cur.execute("INSERT INTO facts (fact) VALUES (%s)", (fact_text,))
+        else:
+            cur.execute(
+                "INSERT INTO facts (ts, fact) VALUES (?, ?)",
+                (datetime.datetime.now(datetime.timezone.utc).isoformat(), fact_text),
+            )
+        conn.commit()
+        cur.close()
+        conn.close()
 
 
 def all_facts():
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT fact FROM facts ORDER BY id ASC")
-    rows = [r[0] for r in cur.fetchall()]
-    cur.close()
-    conn.close()
-    return rows
+    with _DB_LOCK:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT fact FROM facts ORDER BY id ASC")
+        rows = [r[0] for r in cur.fetchall()]
+        cur.close()
+        conn.close()
+        return rows
 
 
 def clear_memory():
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM conversations")
-    cur.execute("DELETE FROM facts")
-    conn.commit()
-    cur.close()
-    conn.close()
+    with _DB_LOCK:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM conversations")
+        cur.execute("DELETE FROM facts")
+        conn.commit()
+        cur.close()
+        conn.close()
 
 
 # --- REAL-WORLD CODE GENERATION ENGINE ---
@@ -724,8 +751,9 @@ def get_weather(query_str: str) -> str:
     stop_words = {"weather", "temperature", "what", "is", "the", "on", "at", "in", "for", "వాతావరణం", "मौसम"}
     words = [w for w in query_str.lower().split() if w not in stop_words]
     target_city = " ".join(words).strip() or "Bhimavaram"
+    encoded_city = quote(target_city)
     try:
-        geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={target_city}&count=1&language=en&format=json"
+        geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={encoded_city}&count=1&language=en&format=json"
         geo_data = requests.get(geo_url, timeout=4).json()
         if geo_data.get("results"):
             loc = geo_data["results"][0]
@@ -741,7 +769,7 @@ def get_weather(query_str: str) -> str:
         pass
 
     try:
-        url = f"https://wttr.in/{target_city}?format=%C+%t"
+        url = f"https://wttr.in/{encoded_city}?format=%C+%t"
         res = requests.get(url, headers={"User-Agent": "curl/7.68.0"}, timeout=4)
         if res.status_code == 200 and "Unknown" not in res.text:
             return f"{target_city.capitalize()}: {res.text.strip()}."
@@ -923,21 +951,22 @@ def memory_route():
 def reminders_due():
     now = time.time()
     due_items = []
-    conn = get_db_connection()
-    cur = conn.cursor()
-    if is_postgres(conn):
-        cur.execute("SELECT id, task FROM reminders WHERE due_time <= %s AND is_fired = 0", (now,))
-        for r_id, task in cur.fetchall():
-            due_items.append({"id": r_id, "task": task})
-            cur.execute("UPDATE reminders SET is_fired = 1 WHERE id = %s", (r_id,))
-    else:
-        cur.execute("SELECT id, task FROM reminders WHERE due_time <= ? AND is_fired = 0", (now,))
-        for r_id, task in cur.fetchall():
-            due_items.append({"id": r_id, "task": task})
-            cur.execute("UPDATE reminders SET is_fired = 1 WHERE id = ?", (r_id,))
-    conn.commit()
-    cur.close()
-    conn.close()
+    with _DB_LOCK:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        if is_postgres(conn):
+            cur.execute("SELECT id, task FROM reminders WHERE due_time <= %s AND is_fired = 0", (now,))
+            for r_id, task in cur.fetchall():
+                due_items.append({"id": r_id, "task": task})
+                cur.execute("UPDATE reminders SET is_fired = 1 WHERE id = %s", (r_id,))
+        else:
+            cur.execute("SELECT id, task FROM reminders WHERE due_time <= ? AND is_fired = 0", (now,))
+            for r_id, task in cur.fetchall():
+                due_items.append({"id": r_id, "task": task})
+                cur.execute("UPDATE reminders SET is_fired = 1 WHERE id = ?", (r_id,))
+        conn.commit()
+        cur.close()
+        conn.close()
     return jsonify({"due": due_items})
 
 
@@ -970,12 +999,21 @@ def assistant_events():
     _ensure_monitor_started()
 
     def event_stream():
-        pending = drain_notifications()
-        if pending:
-            for alert in pending:
-                yield f"event: proactive_alert\ndata: {json.dumps(alert, ensure_ascii=False)}\n\n"
-        else:
-            yield 'event: heartbeat\ndata: {"status": "idle"}\n\n'
+        last_heartbeat = time.monotonic()
+        try:
+            while True:
+                pending = drain_notifications() or []
+                if pending:
+                    for alert in pending:
+                        payload = json.dumps(alert, ensure_ascii=False)
+                        yield f"event: proactive_alert\ndata: {payload}\n\n"
+                    last_heartbeat = time.monotonic()
+                elif time.monotonic() - last_heartbeat >= 15:
+                    yield 'event: heartbeat\ndata: {"status": "idle"}\n\n'
+                    last_heartbeat = time.monotonic()
+                time.sleep(1.0)
+        except (GeneratorExit, BrokenPipeError):
+            logger.debug("SSE client disconnected from /assistant/events")
 
     return Response(
         event_stream(),
@@ -1000,16 +1038,23 @@ def project_briefing_route():
 
 @app.route("/generated_images/<filename>")
 def generated_images(filename):
-    return send_from_directory(TEXT_IMAGE_DIR, filename)
+    safe_name = os.path.basename(filename)
+    if safe_name != filename or not safe_name:
+        return jsonify({"error": "Invalid filename"}), 400
+    return send_from_directory(TEXT_IMAGE_DIR, safe_name)
 
 
 @app.route("/generate_image", methods=["POST"])
 def generate_image_route():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     prompt = (data.get("text") or data.get("prompt") or "").strip()
     if not prompt:
         return jsonify({"reply": "Tell me what kind of image to generate."}), 400
-    generated = generate_image_result(prompt)
+    try:
+        generated = generate_image_result(prompt)
+    except Exception as exc:
+        logger.exception("Image generation failed")
+        return jsonify({"error": f"Could not generate image: {exc}"}), 500
     return jsonify({
         "reply": f"Image created for: {prompt}",
         "image_url": generated["url"],
@@ -1019,18 +1064,28 @@ def generate_image_route():
 
 @app.route("/speak", methods=["POST"])
 def speak():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     text = (data.get("text") or "").strip()
-    lang = data.get("lang", "en-IN")
+    lang = str(data.get("lang") or "en-IN")[:16]
 
     if not text:
         return jsonify({"status": "empty_text"}), 400
+    if len(text) > 1000:
+        return jsonify({"error": "Text exceeds 1000 character limit"}), 400
 
     # 1. Primary: Edge TTS
+    future = None
     try:
         future = queue_tts_request(text, lang)
         audio_bytes = future.result(timeout=30)
-        return Response(audio_bytes, mimetype="audio/mpeg")
+        if audio_bytes:
+            return Response(audio_bytes, mimetype="audio/mpeg")
+    except TTSQueueFullError:
+        return jsonify({"error": "Voice synthesizer is busy. Try again shortly."}), 429
+    except concurrent.futures.TimeoutError:
+        if future:
+            future.cancel()
+        logger.warning("Edge TTS timed out")
     except Exception:
         logger.exception("Edge TTS generation failed")
 
@@ -1056,13 +1111,15 @@ def speak():
 
 @app.route("/trigger_zara", methods=["POST"])
 def trigger_zara():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     user_text = (data.get("text") or "").strip()
-    selected_lang = data.get("lang", "en-IN")
+    selected_lang = str(data.get("lang") or "en-IN")[:16]
     lang_code = selected_lang.split("-")[0]
 
     if not user_text:
         return jsonify({"reply": "I did not catch that."}), 400
+    if len(user_text) > 4000:
+        return jsonify({"reply": "Message is too long."}), 400
 
     lower = user_text.lower()
 
@@ -1073,22 +1130,23 @@ def trigger_zara():
     if rem_match:
         task, qty, unit = rem_match.group(1), int(rem_match.group(2)), rem_match.group(3)
         mult = 60 if "minute" in unit else 3600 if "hour" in unit else 1
-        conn = get_db_connection()
-        cur = conn.cursor()
         due_time = time.time() + (qty * mult)
-        if is_postgres(conn):
-            cur.execute(
-                "INSERT INTO reminders (task, due_time, is_fired) VALUES (%s, %s, 0)",
-                (task, due_time),
-            )
-        else:
-            cur.execute(
-                "INSERT INTO reminders (task, due_time, is_fired) VALUES (?, ?, 0)",
-                (task, due_time),
-            )
-        conn.commit()
-        cur.close()
-        conn.close()
+        with _DB_LOCK:
+            conn = get_db_connection()
+            cur = conn.cursor()
+            if is_postgres(conn):
+                cur.execute(
+                    "INSERT INTO reminders (task, due_time, is_fired) VALUES (%s, %s, 0)",
+                    (task, due_time),
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO reminders (task, due_time, is_fired) VALUES (?, ?, 0)",
+                    (task, due_time),
+                )
+            conn.commit()
+            cur.close()
+            conn.close()
 
         reply = f"Reminder set for {task} in {qty} {unit}."
         log_turn("user", user_text, lang_code)
@@ -1112,6 +1170,8 @@ def trigger_zara():
             if facts
             else "I do not have any saved memories yet."
         )
+        log_turn("user", user_text, lang_code)
+        log_turn("assistant", reply, lang_code)
         return jsonify({"reply": reply})
 
     # 3. Capabilities
@@ -1135,7 +1195,14 @@ def trigger_zara():
     )
     if img_match:
         prompt = img_match.group(1).strip() or "Zara creative concept"
-        generated = generate_image_result(prompt)
+        try:
+            generated = generate_image_result(prompt)
+        except Exception as exc:
+            logger.exception("Image generation in /trigger_zara failed")
+            reply = f"I could not generate that image right now: {exc}"
+            log_turn("user", user_text, lang_code)
+            log_turn("assistant", reply, lang_code)
+            return jsonify({"reply": reply}), 500
         reply = f"Image created for: {prompt}. Open this in your browser: {generated['url']}"
         log_turn("user", user_text, lang_code)
         log_turn("assistant", reply, lang_code)
