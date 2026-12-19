@@ -8,3 +8,17 @@ node_modules/
 __pycache__/
 **/__pycache__/
 *.db
+
+.venv/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.zip
+.env
+
+.venv/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.zip
+.env
